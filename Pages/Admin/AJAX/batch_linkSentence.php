@@ -1,103 +1,172 @@
 <?php
-    // fitur ajax untuk upload cards
-    // data yang di read di dalam excel di simpan di dalam session agar tidak perlu read lagi
-    session_start();
-    include "../../../SQL_Queries/connection.php";
-    $count = 0;
 
-    // memulai transaksi database
-    mysqli_begin_transaction($con);
-    $success = true;
+declare(strict_types=1);
 
-    try {
-        // jika database cards sudah ada isinya, maka hapus dulu semuanya baru masukkan yang sudah di update jika belum, maka langsung masukkan data
-        if (mysqli_num_rows(mysqli_query($con, "SELECT * FROM junction_card_sentence")) > 0) {
-            // menghapus data lama
-            if (!mysqli_query($con, "DELETE FROM junction_card_sentence")) {
-                throw new Exception("Gagal menghapus data lama: " . mysqli_error($con));
-            }
+/**
+ * AJAX: replace `junction_card_sentence` with the links the link-sentence page validated and staged
+ * in the session.
+ *
+ *   1. POST only + admin + CSRF.
+ *   2. Validate the whole staged import and the backup file BEFORE touching the database.
+ *   3. Move the backup file into place, then ONE transaction: DELETE + INSERT + verify counts +
+ *      verify every link points at an existing card and sentence + data_backup bookkeeping.
+ *      Any failure => rollback and the backup file goes back to temp/. Old data intact.
+ *   4. Delete rotated-out backup files only after a successful COMMIT.
+ */
+session_start();
+ini_set('memory_limit', '256M');   // the staged import (26k+ rows) is held in memory, as in SentenceImport pages
+set_time_limit(300);
+require_once __DIR__ . '/../Components/ImportGuard.php';
+include __DIR__ . '/../../../SQL_Queries/connection.php';
+
+const BACKUP_KEEP = 7;   // same rotation as before: keep the 7 most recent card_sentence backups
+
+$adminId = guard_ajax_admin_post($con);
+
+/* ---- 2. validate everything first ---- */
+$valid = $_SESSION['validLinks'] ?? null;
+if (!is_array($valid) || count($valid) === 0) {
+    import_fail(422, 'There is no validated link import pending, so nothing was changed. Upload the file again.');
+}
+
+$file = $_SESSION['filePath'] ?? null;
+if (!is_string($file) || preg_match('/^CRG_backup_junction_\d{6}_\d{4}_[A-Za-z0-9_-]{1,64}\.xlsx?$/', $file) !== 1) {
+    import_fail(422, 'The uploaded file reference is missing or invalid, so nothing was changed. Upload the file again.');
+}
+
+$backupDir = __DIR__ . '/../../../../Backup/card_sentence';   // same folder the old code used
+$tempFile  = $backupDir . '/temp/' . $file;
+$finalFile = $backupDir . '/' . $file;
+if (!is_file($tempFile)) {
+    import_fail(422, 'The uploaded backup file has expired, so nothing was changed. Upload the file again.');
+}
+
+try {
+    $rows = [];
+    $seen = [];
+    foreach ($valid as $v) {
+        if (!is_array($v)) {
+            throw new ImportAbort('The import data is malformed. Nothing was changed.');
         }
-
-        // pembangunan string query insert sql
-        $query = "INSERT INTO junction_card_sentence (card_id, sentence_code, priority) VALUES ";
-        foreach ($_SESSION["validLinks"] as $key => $value) {
-            // mysqli_real_escape_string untuk menghindari error saat input contohnya jika data dalam cell memiliki " / ' / ( / )
-            $cardID = mysqli_real_escape_string($con, $value["cardID"]);
-            $sentenceCode = mysqli_real_escape_string($con, $value["sentenceCode"]);
-            $priority = mysqli_real_escape_string($con, $value["priority"]);
-
-            if ($count == 35) {
-                // query upload akan dikirim setiap selesai membangun query dengan 35 values, karena jika lebih, akan error
-                $count = 0;
-                $query = substr($query, 0, -2);
-                if (!mysqli_query($con, $query)) {
-                    throw new Exception("Gagal insert batch: " . mysqli_error($con));
-                }
-                $query = "INSERT INTO junction_card_sentence (card_id, sentence_code, priority) VALUES ";
-            }
-            $count++;
-
-            $query .= "($cardID, '$sentenceCode', $priority), ";
+        $cardId   = import_int($v['cardID'] ?? null);
+        $priority = import_int($v['priority'] ?? null);
+        $code     = import_text($v['sentenceCode'] ?? null, 255);
+        if ($cardId === null || $cardId < 1) {
+            throw new ImportAbort('A link has an invalid card ID. Nothing was changed.');
         }
-
-        // mengirim query sisa
-        if ($count > 0) {
-            $query = substr($query, 0, -2);
-            if (!mysqli_query($con, $query)) {
-                throw new Exception("Gagal insert sisa: " . mysqli_error($con));
-            }
+        if ($code === '') {
+            throw new ImportAbort("A link for card $cardId has an empty sentence code. Nothing was changed.");
         }
-
-        // jika semua berhasil, commit perubahan
-        mysqli_commit($con);
-    } catch (Exception $e) {
-        // jika ada error, batalkan semua perubahan
-        mysqli_rollback($con);
-        $success = false;
-
-        // untuk pengembangan: tampilkan pesan error (hapus di produksi)
-        echo "<script>console.error(" . json_encode($e->getMessage()) . ");</script>";
+        if ($priority === null) {
+            throw new ImportAbort("The link for card $cardId has an invalid priority. Nothing was changed.");
+        }
+        // primary key is (card_id, sentence_code) with a case-insensitive collation
+        $key = $cardId . '|' . mb_strtolower(rtrim($code));
+        if (isset($seen[$key])) {
+            throw new ImportAbort("The link card $cardId / sentence " . $code . ' appears more than once. Nothing was changed.');
+        }
+        $seen[$key] = true;
+        $rows[] = [$cardId, $code, $priority];
     }
-?>
+} catch (ImportAbort $e) {
+    import_fail($e->httpStatus(), $e->getMessage());
+}
 
-<!-- menampilkan data yang berhasil ke upload -->
-<?php 
-    if($success) { 
-        if(mysqli_num_rows(mysqli_query($con, "SELECT import_type FROM data_backup WHERE import_type = 'card_sentence'")) == 7) {
-            $old = mysqli_query($con, "SELECT import_batch_id, import_batch_name FROM data_backup WHERE import_type = 'card_sentence' ORDER BY imported_at ASC LIMIT 1");
-            $old = mysqli_fetch_assoc($old);
-            $importID = $old["import_batch_id"];
-            $importName = $old["import_batch_name"];
+$expected   = count($rows);
+$totalInXls = count(is_array($_SESSION['allLinks'] ?? null) ? $_SESSION['allLinks'] : []);
+$skipped    = count(is_array($_SESSION['invalidLinks'] ?? null) ? $_SESSION['invalidLinks'] : []);
 
-            mysqli_query($con, "DELETE FROM data_backup WHERE import_batch_id = '$importID'");
-            unlink("../../../../Backup/card_sentence/" . $importName);
+/* ---- 3. atomic replacement ---- */
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+
+$before = (int) $con->query('SELECT COUNT(*) FROM junction_card_sentence')->fetch_row()[0];
+import_require_confirmation_for_shrink($before, max(0, $before - $expected), 'card-sentence links');
+
+import_log('started', ['admin' => $adminId, 'table' => 'junction_card_sentence', 'rows_before' => $before, 'rows_expected' => $expected, 'file' => $file]);
+
+// keep the backup safe first; it is moved back if the database work fails
+if (!rename($tempFile, $finalFile)) {
+    import_fail(500, 'Could not store the backup file, so nothing was changed.');
+}
+
+$oldFiles = [];
+$con->begin_transaction();
+try {
+    $con->query('DELETE FROM junction_card_sentence');
+
+    $inserted = import_bulk_insert($con, 'junction_card_sentence', ['card_id', 'sentence_code', 'priority'], 'isi', $rows);
+    $after    = (int) $con->query('SELECT COUNT(*) FROM junction_card_sentence')->fetch_row()[0];
+    if ($inserted !== $expected || $after !== $expected) {
+        throw new RuntimeException("expected $expected rows, inserted $inserted, table has $after");
+    }
+
+    // the page checked this at upload time; check again because the data may have changed since
+    $orphans = (int) $con->query(
+        'SELECT COUNT(*) FROM junction_card_sentence j
+         LEFT JOIN cards c ON c.card_id = j.card_id
+         LEFT JOIN example_sentence s ON s.sentence_code = j.sentence_code
+         WHERE c.card_id IS NULL OR s.sentence_code IS NULL'
+    )->fetch_row()[0];
+    if ($orphans > 0) {
+        throw new ImportAbort("$orphans link(s) point to a card or sentence that no longer exists. Nothing was changed.");
+    }
+
+    // backup bookkeeping inside the same transaction
+    $con->query("UPDATE data_backup SET is_current_version = 0 WHERE import_type = 'card_sentence'");
+    $old = $con->query(
+        "SELECT import_batch_id, import_batch_name FROM data_backup
+         WHERE import_type = 'card_sentence' ORDER BY imported_at ASC"
+    )->fetch_all(MYSQLI_ASSOC);
+    $excess = count($old) - (BACKUP_KEEP - 1);               // leave room for the new row
+    if ($excess > 0) {
+        $del = $con->prepare('DELETE FROM data_backup WHERE import_batch_id = ?');
+        foreach (array_slice($old, 0, $excess) as $o) {
+            $del->bind_param('s', $o['import_batch_id']);
+            $del->execute();
+            $oldFiles[] = basename((string) $o['import_batch_name']);
         }
+        $del->close();
+    }
+    $ins = $con->prepare(
+        "INSERT INTO data_backup (import_type, import_batch_name, total_records, successful_import,
+                                  skipped_import, imported_by, is_current_version)
+         VALUES ('card_sentence', ?, ?, ?, ?, ?, 1)"
+    );
+    $ins->bind_param('siiis', $file, $totalInXls, $inserted, $skipped, $adminId);
+    $ins->execute();
+    $ins->close();
 
-        $countAll = count($_SESSION["allLinks"]);
-        $countValid = count($_SESSION["validLinks"]);
-        $countInvalid = count($_SESSION["invalidLinks"]);
-        $importedBy = $_COOKIE["user_id"];
+    $con->commit();
+} catch (Throwable $e) {
+    try {
+        $con->rollback();
+    } catch (Throwable) {
+    }
+    @rename($finalFile, $tempFile);                           // so the import can be retried
+    import_log('rolled_back', ['admin' => $adminId, 'table' => 'junction_card_sentence', 'rows_before' => $before, 'error' => $e->getMessage()]);
+    if ($e instanceof ImportAbort) {
+        import_fail($e->httpStatus(), $e->getMessage());
+    }
+    import_fail(500, 'The import failed and was rolled back. The existing links were not changed.');
+}
+import_log('committed', ['admin' => $adminId, 'table' => 'junction_card_sentence', 'rows_before' => $before, 'rows_after' => $after, 'file' => $file]);
 
-        $fileName = $_SESSION["filePath"];
-        $oldPath = "../../../../Backup/card_sentence/temp/" . $fileName;
-        $newPath = "../../../../Backup/card_sentence/" . $fileName;
-        $userID = $_COOKIE["user_id"];
+/* ---- 4. success: housekeeping only after COMMIT ---- */
+foreach ($oldFiles as $name) {
+    if ($name !== '' && $name !== $file) {
+        @unlink($backupDir . '/' . $name);
+    }
+}
+foreach (glob($backupDir . '/temp/*') ?: [] as $leftover) {
+    if (is_file($leftover)) {
+        @unlink($leftover);
+    }
+}
 
-        if (!rename($oldPath, $newPath)) {
-            echo "<h2>Failed to move backup file from temp folder.</h2>";
-        }
-        $folder = '../../../../Backup/card_sentence/temp/';
+$invalid = is_array($_SESSION['invalidLinks'] ?? null) ? $_SESSION['invalidLinks'] : [];
+unset($_SESSION['allLinks'], $_SESSION['validLinks'], $_SESSION['invalidLinks'], $_SESSION['filePath'], $_SESSION['cardCache'], $_SESSION['sentenceCache']);
 
-        $files = glob($folder . '*');
-        foreach ($files as $file) {
-            if (is_file($file)) {
-                unlink($file);
-            }
-        }
-
-        mysqli_query($con, "UPDATE data_backup SET is_current_version = 0 WHERE import_type = 'card_sentence'");
-        mysqli_query($con, "INSERT INTO data_backup (import_type, import_batch_name, total_records, successful_import, skipped_import, imported_by, is_current_version) 
-        VALUES ('card_sentence', '$fileName', $countAll, $countValid, $countInvalid, '$userID', 1)")
+header('Content-Type: text/html; charset=utf-8');
 ?>
 <table id="valid">
     <caption style="background-color: green;">Cards Successfully Uploaded</caption>
@@ -106,22 +175,20 @@
         <th>Sentence Code</th>
         <th>Priority</th>
     </tr>
-
     <?php
-        $links = mysqli_query($con, "SELECT * FROM junction_card_sentence");
-        while ($link = mysqli_fetch_array($links)) {
-            echo "<tr>";
-            echo "<td>" . $link["card_id"] . "</td>";
-            echo "<td>" . $link["sentence_code"] . "</td>";
-            echo "<td>" . $link["priority"] . "</td>";
-            echo "</tr>";
-        }
+    $links = $con->query('SELECT * FROM junction_card_sentence');
+    while ($link = $links->fetch_assoc()) {
+        echo '<tr>';
+        echo '<td>' . import_h($link['card_id']) . '</td>';
+        echo '<td>' . import_h($link['sentence_code']) . '</td>';
+        echo '<td>' . import_h($link['priority']) . '</td>';
+        echo '</tr>';
+    }
     ?>
 </table>
 
-<!-- menampilkan data yang gagal ke upload (invalid) -->
 <table>
-    <caption style = "background-color: red;">Invalid Links</caption>
+    <caption style="background-color: red;">Invalid Links</caption>
     <tr>
         <th>Card ID</th>
         <th>Sentence Code</th>
@@ -129,25 +196,14 @@
         <th>Reason</th>
     </tr>
     <?php
-        foreach($_SESSION["invalidLinks"] as $links) {
-            $cardID = $links["cardID"];
-            $sentenceCode = $links["sentenceCode"];
-            $priority = $links["priority"];
-            $reason = $links["reason"];
-            echo "<tr>";
-                echo "<td>$cardID</td>";
-                echo "<td>$sentenceCode</td>";
-                echo "<td>$priority</td>";
-                echo "<td>$reason</td>";
-            echo "</tr>";
-        }
-        unset($_SESSION["allLinks"]);
-        unset($_SESSION["validLinks"]);
-        unset($_SESSION["invalidLinks"]);
-        unset($_SESSION["filePath"]);
+    foreach ($invalid as $l) {
+        echo '<tr>';
+        echo '<td>' . import_h($l['cardID'] ?? '') . '</td>';
+        echo '<td>' . import_h($l['sentenceCode'] ?? '') . '</td>';
+        echo '<td>' . import_h($l['priority'] ?? '') . '</td>';
+        // "reason" is HTML (<p>…</p>) generated by the link-sentence page itself, not copied from the Excel file
+        echo '<td>' . ($l['reason'] ?? '') . '</td>';
+        echo '</tr>';
+    }
     ?>
 </table>
-<?php }
-else {
-    echo "<h1>Upload Failed</h1>";
-} ?>

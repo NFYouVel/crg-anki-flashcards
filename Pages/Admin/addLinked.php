@@ -1,9 +1,13 @@
 <?php
 session_start();
 include_once "../../SQL_Queries/connection.php";
-$user_id = $_SESSION["user_id"];
-if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id = '$user_id'"))["role"] != 1) {
-    header("Location: ../Login");
+require_once __DIR__ . "/Components/ImportGuard.php";
+
+$adminId = guard_page_admin($con);   // redirects AND exits for anyone who is not an admin
+$csrf    = guard_csrf_token();
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !guard_same_origin()) {
+    http_response_code(403);
+    exit('Forbidden');
 }
 ?>
 <!DOCTYPE html>
@@ -43,6 +47,11 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
             justify-content: center;
             align-items: center;
             cursor: pointer;
+        }
+
+        .button:disabled {
+            opacity: .5;
+            cursor: default;
         }
 
         #tables {
@@ -136,6 +145,8 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
         }
     </style>
     <script>
+        const CSRF = <?php echo json_encode($csrf); ?>;
+
         function previewModes(str) {
             var xmlhttp;
             if (window.XMLHttpRequest != null) {
@@ -153,26 +164,44 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
             xmlhttp.send();
         }
 
-        function uploadLinks() {
-            document.getElementById("loadingScreen").style.display = "flex";
-            var xmlhttp;
-            if (window.XMLHttpRequest != null) {
-                xmlhttp = new XMLHttpRequest();
-            } else {
-                xmlhttp = new ActiveXObject("Microsoft.XMLHTTP");
-            }
-
-            xmlhttp.onreadystatechange = function() {
-                if (xmlhttp.readyState == 4 && xmlhttp.status == 200) {
-                    document.getElementById("tables").innerHTML = xmlhttp.responseText;
-                    document.getElementById("cancel").innerText = "Back";
-                    document.getElementById("loadingScreen").style.display = "none";
-                    document.getElementById("importButton").style.display = "none";
-                    document.getElementById("filter").style.display = "none";
+        // The import is a POST with a CSRF token. A failed import shows the server's message and
+        // leaves the button usable; the database is only changed when the server answers 200.
+        async function uploadLinks(confirmRemoval = false) {
+            const loading = document.getElementById("loadingScreen");
+            const importButton = document.getElementById("importButton");
+            loading.style.display = "flex";
+            importButton.disabled = true;
+            try {
+                const res = await fetch("AJAX/batch_linkSentence.php", {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    body: "csrf=" + encodeURIComponent(CSRF) + (confirmRemoval ? "&confirm_removal=1" : "")
+                });
+                const text = await res.text();
+                if (res.status === 409) {
+                    // the server wants an explicit OK before removing a large share of the existing data
+                    if (confirm(text + "\n\nDo you want to continue anyway?")) {
+                        return await uploadLinks(true);
+                    }
+                    importButton.disabled = false;
+                    return;
                 }
+                if (!res.ok) {
+                    throw new Error(text || ("Import failed (HTTP " + res.status + ")"));
+                }
+                document.getElementById("tables").innerHTML = text;
+                document.getElementById("cancel").innerText = "Back";
+                importButton.style.display = "none";
+                document.getElementById("filter").style.display = "none";
+            } catch (e) {
+                importButton.disabled = false;
+                alert(e.message);
+            } finally {
+                loading.style.display = "none";
             }
-            xmlhttp.open("GET", "AJAX/batch_linkSentence.php", true);
-            xmlhttp.send();
         }
     </script>
 </head>
@@ -191,14 +220,15 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
         $fileExtension = pathinfo($fileName, PATHINFO_EXTENSION);
 
         $allowedExtensions = ['xls', 'xlsx'];
+        $staged = false;   // true only when the file was read completely and its backup copy was stored
+        $allLinks = [];
+        $validLinks = [];
+        $invalidLinks = [];
 
         if (in_array($fileExtension, $allowedExtensions)) {
             try {
                 $spreadsheet = IOFactory::load($fileTmpPath);
                 $sheet = $spreadsheet->getActiveSheet();
-                $allLinks = [];
-                $validLinks = [];
-                $invalidLinks = [];
                 $cardIDsToFetch = [];
                 $sentenceCodeToFetch = [];
 
@@ -239,7 +269,7 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
                 $sentenceCache = [];
                 if (!empty($sentenceCodeToFetch)) {
                     $sentenceCodeList = implode("','", array_map(function ($c) use ($con) {
-                        return mysqli_real_escape_string($con, $c);
+                        return mysqli_real_escape_string($con, (string) $c);
                     }, $sentenceCodeToFetch));
                     $sentenceResult = mysqli_query($con, "SELECT sentence_code, chinese_sc FROM example_sentence WHERE sentence_code IN ('$sentenceCodeList')");
                     while ($row = mysqli_fetch_array($sentenceResult)) {
@@ -290,25 +320,41 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
                         ];
                     }
                 }
+
+                // Keep the uploaded file as the backup. The name only ever contains characters from the
+                // server-side session (never from the cookie or the client's file name), and
+                // AJAX/batch_linkSentence.php refuses any other shape.
+                date_default_timezone_set("Asia/Jakarta");
+                $date = date("ymd_Hi");
+                $safeUid = preg_replace('/[^A-Za-z0-9_-]/', '', $adminId);
+                $backupName = "CRG_backup_junction_$date" . "_" . $safeUid . "." . $fileExtension;
+                $tempDir = __DIR__ . "/../../../Backup/card_sentence/temp";
+                if (!is_dir($tempDir)) {
+                    @mkdir($tempDir, 0775, true);
+                }
+                if (move_uploaded_file($fileTmpPath, $tempDir . "/" . $backupName)) {
+                    $_SESSION["filePath"] = $backupName;
+                    $staged = true;
+                } else {
+                    echo "<h1>Could not store the backup copy of the uploaded file. Nothing was staged.</h1>";
+                }
             } catch (Exception $e) {
-                echo "<h1>Error loading file: " . $e->getMessage() . "</h1>";
+                echo "<h1>Error loading file: " . import_h($e->getMessage()) . "</h1>";
             }
         } else {
             echo "<h1>Invalid file type. Only .xls and .xlsx files are allowed.</h1>";
         }
-        //membuat session   
-        $_SESSION["allLinks"] = $allLinks;
-        $_SESSION["validLinks"] = $validLinks;
-        $_SESSION["invalidLinks"] = $invalidLinks;
-        $_SESSION["cardCache"] = $cardCache ?? [];
-        $_SESSION["sentenceCache"] = $sentenceCache ?? [];
 
-        date_default_timezone_set("Asia/Jakarta");
-        $date = date("ymd_Hi");
-        $fileExtension = pathinfo($_FILES['link']['name'], PATHINFO_EXTENSION);
-        $fileName = "CRG_backup_junction_$date" . "_" . $_COOKIE["user_id"] . "." . $fileExtension;
-        $_SESSION["filePath"] = $fileName;
-        move_uploaded_file($_FILES['link']['tmp_name'], "../../../Backup/card_sentence/temp/" . $fileName);
+        if ($staged) {
+            $_SESSION["allLinks"] = $allLinks;
+            $_SESSION["validLinks"] = $validLinks;
+            $_SESSION["invalidLinks"] = $invalidLinks;
+            $_SESSION["cardCache"] = $cardCache ?? [];
+            $_SESSION["sentenceCache"] = $sentenceCache ?? [];
+        } else {
+            // nothing usable was uploaded: do not leave an older or half-read import staged
+            unset($_SESSION["allLinks"], $_SESSION["validLinks"], $_SESSION["invalidLinks"], $_SESSION["cardCache"], $_SESSION["sentenceCache"], $_SESSION["filePath"]);
+        }
     }
     ?>
     <div id="loadingScreen">
@@ -371,14 +417,14 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
                             echo "<tr style = 'background-color: red;'>";
                         }
                         echo "
-                                <td>$cardID</td>
-                                <td>$cardSc</td>
-                                <td>$pinyin</td>
-                                <td>$wordClass</td>
-                                <td id='long'>$meaningEng</td>
-                                <td>$sentenceCode</td>
-                                <td>$priority</td>
-                                <td id='long'>$sentSc</td>
+                                <td>" . import_h($cardID) . "</td>
+                                <td>" . import_h($cardSc) . "</td>
+                                <td>" . import_h($pinyin) . "</td>
+                                <td>" . import_h($wordClass) . "</td>
+                                <td id='long'>" . import_h($meaningEng) . "</td>
+                                <td>" . import_h($sentenceCode) . "</td>
+                                <td>" . import_h($priority) . "</td>
+                                <td id='long'>" . import_h($sentSc) . "</td>
                             </tr>";
                     }
                 }

@@ -1,9 +1,14 @@
 <?php
 session_start();
 include_once "../../SQL_Queries/connection.php";
-$user_id = $_SESSION["user_id"];
-if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id = '$user_id'"))["role"] != 1) {
-    header("Location: ../Login");
+require_once __DIR__ . "/Components/ImportGuard.php";
+
+$adminId = guard_page_admin($con);   // redirects AND exits for anyone who is not an admin
+$csrf    = guard_csrf_token();
+// uploading (and the auto-import below) is a POST: it must come from this site, not from another page
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && !guard_same_origin()) {
+    http_response_code(403);
+    exit('Forbidden');
 }
 ?>
 <!DOCTYPE html>
@@ -47,6 +52,11 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
             justify-content: center;
             align-items: center;
             cursor: pointer;
+        }
+
+        .button:disabled {
+            opacity: .5;
+            cursor: default;
         }
 
         table {
@@ -139,25 +149,45 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
         }
     </style>
     <script>
-        function uploadCards() {
-            document.getElementById("loadingScreen").style.display = "flex";
-            var xmlhttp;
-            if (window.XMLHttpRequest != null) {
-                xmlhttp = new XMLHttpRequest();
-            } else {
-                xmlhttp = new ActiveXObject("Microsoft.XMLHTTP");
-            }
+        const CSRF = <?php echo json_encode($csrf); ?>;
 
-            xmlhttp.onreadystatechange = function() {
-                if (xmlhttp.readyState == 4 && xmlhttp.status == 200) {
-                    document.getElementById("tables").innerHTML = xmlhttp.responseText;
-                    document.getElementById("cancel").innerText = "Back";
-                    document.getElementById("loadingScreen").style.display = "none";
-                    document.getElementById("importButton").style.display = "none";
+        // The import is a POST with a CSRF token. A failed import shows the server's message and
+        // leaves the button usable; the database is only changed when the server answers 200.
+        async function uploadCards(confirmRemoval = false) {
+            const loading = document.getElementById("loadingScreen");
+            const importButton = document.getElementById("importButton");
+            loading.style.display = "flex";
+            importButton.disabled = true;
+            try {
+                const res = await fetch("AJAX/batch_cards.php", {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    body: "csrf=" + encodeURIComponent(CSRF) + (confirmRemoval ? "&confirm_removal=1" : "")
+                });
+                const text = await res.text();
+                if (res.status === 409) {
+                    // the server wants an explicit OK before removing a large share of the existing data
+                    if (confirm(text + "\n\nDo you want to continue anyway?")) {
+                        return await uploadCards(true);
+                    }
+                    importButton.disabled = false;
+                    return;
                 }
+                if (!res.ok) {
+                    throw new Error(text || ("Import failed (HTTP " + res.status + ")"));
+                }
+                document.getElementById("tables").innerHTML = text;
+                document.getElementById("cancel").innerText = "Back";
+                importButton.style.display = "none";
+            } catch (e) {
+                importButton.disabled = false;
+                alert(e.message);
+            } finally {
+                loading.style.display = "none";
             }
-            xmlhttp.open("GET", "AJAX/batch_cards.php", true);
-            xmlhttp.send();
         }
 
         function previewModes(str) {
@@ -279,7 +309,9 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
                     }
                 }
             } catch (Exception $e) {
-                echo "<h1>Error loading file: " . $e->getMessage() . "</h1>";
+                echo "<h1>Error loading file: " . import_h($e->getMessage()) . "</h1>";
+                // a file that could not be read must not leave half-parsed rows staged for import
+                $allCards = $validCards = $invalidCards = [];
             }
         } else {
             echo "<h1>Invalid file type. Only .xls and .xlsx files are allowed.</h1>";
@@ -307,9 +339,9 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
             </div>
         </div>
         <h1 style="display: flex; justify-content: space-evenly;">
-            <span>Total Cards: <?php echo count($_SESSION["allCards"]); ?></span>
-            <span>Valid Cards: <?php echo count($_SESSION["validCards"]); ?></span>
-            <span>Invalid Cards: <?php echo count($_SESSION["invalidCards"]); ?></span>
+            <span>Total Cards: <?php echo count($_SESSION["allCards"] ?? []); ?></span>
+            <span>Valid Cards: <?php echo count($_SESSION["validCards"] ?? []); ?></span>
+            <span>Invalid Cards: <?php echo count($_SESSION["invalidCards"] ?? []); ?></span>
         </h1>
         <div id="tables">
             <table id="preview">
@@ -326,20 +358,21 @@ if (mysqli_fetch_assoc(mysqli_query($con, "SELECT role FROM users WHERE user_id 
                     <th>Sentence Count</th>
                 </tr>
                 <?php
-                foreach ($_SESSION["allCards"] as $key => $value) {
+                foreach (($_SESSION["allCards"] ?? []) as $key => $value) {
                     if (isset($_SESSION["validCards"][$key])) {
                         echo "<tr style = 'background-color: green;'>";
                     } else if (isset($_SESSION["invalidCards"][$key])) {
                         echo "<tr style = 'background-color: red;'>";
                     }
-                    echo "<td>" . $value["cardID"] . "</td>";
-                    echo "<td>" . $value["traditional"] . "</td>";
-                    echo "<td>" . $value["simplified"] . "</td>";
-                    echo "<td>" . $value["priority"] . "</td>";
+                    echo "<td>" . import_h($value["cardID"]) . "</td>";
+                    echo "<td>" . import_h($value["traditional"]) . "</td>";
+                    echo "<td>" . import_h($value["simplified"]) . "</td>";
+                    echo "<td>" . import_h($value["priority"]) . "</td>";
+                    // convert() is left as it was: its output format is not known to this patch
                     echo "<td>" . convert($value["pinyin"]) . "</td>";
-                    echo "<td>" . $value["class"] . "</td>";
-                    echo "<td id = 'long'>" . $value["english"] . "</td>";
-                    echo "<td id = 'long'>" . $value["indo"] . "</td>";
+                    echo "<td>" . import_h($value["class"]) . "</td>";
+                    echo "<td id = 'long'>" . import_h($value["english"]) . "</td>";
+                    echo "<td id = 'long'>" . import_h($value["indo"]) . "</td>";
                     echo "<td>0</td>";
                     echo "</tr>";
                 }
