@@ -2,9 +2,6 @@
 
 declare(strict_types=1);
 
-use OpenSpout\Reader\XLSX\Options;
-use OpenSpout\Reader\XLSX\Reader;
-
 /** Error whose message is safe to show to the admin. */
 final class SentenceImportException extends RuntimeException {}
 
@@ -12,7 +9,7 @@ final class SentenceImportException extends RuntimeException {}
  * Low-memory sentence import (no staging table).
  *
  * Flow:
- *   1. parse()   streams the .xlsx row by row (OpenSpout) and appends every row to
+ *   1. parse()   streams the .xlsx row by row (SentenceXlsx, below) and appends every row to
  *                <import dir>/rows.jsonl as one line: "V[json]" (valid) or "I[json]" (invalid).
  *                Only counters + a code=>row map live in memory; the PHP session keeps just
  *                {id, backup, total, valid, invalid}.
@@ -159,77 +156,56 @@ final class SentenceImport
             throw new SentenceImportException('Cannot create the row file.');
         }
 
-        // SHOULD_PRESERVE_EMPTY_ROWS keeps $rowNo equal to the Excel row number; the temp folder keeps
-        // OpenSpout's own scratch files inside the import folder. OpenSpout 5 takes options in the
-        // constructor (read-only object), OpenSpout 4 uses public properties + setTempFolder().
-        if (method_exists(Options::class, '__construct')) {
-            $options = new Options(SHOULD_PRESERVE_EMPTY_ROWS: true, tempFolder: $dir);
-        } else {
-            $options = new Options();
-            $options->SHOULD_PRESERVE_EMPTY_ROWS = true;
-            $options->setTempFolder($dir);
-        }
-        $reader = new Reader($options);
-
         $flags     = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
             | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR;
-        $seen      = [];   // code => first row number (only memory that grows: ~5 MB for 55K rows)
+        $seen      = [];   // code => first row number (the only structure that grows: ~5 MB for 55K rows)
         $valid     = 0;
         $invalid   = 0;
         $invalidId = 1;
-        $rowNo     = 0;
         $blankRun  = 0;
 
         try {
-            $reader->open($xlsxPath);
-            foreach ($reader->getSheetIterator() as $sheet) {
-                if (!$sheet->isActive()) {          // same sheet PhpSpreadsheet's getActiveSheet() used
+            // $rowNo is the real Excel row number, $cells is [zero-based column => text] (non-empty cells only)
+            foreach (SentenceXlsx::rows($xlsxPath) as $rowNo => $cells) {
+                if ($rowNo === 1) {                     // header row
                     continue;
                 }
-                foreach ($sheet->getRowIterator() as $row) {
-                    $rowNo++;
-                    if ($rowNo === 1) {             // header row
-                        continue;
-                    }
 
-                    $cells = $row->toArray();
-                    $f = [];
-                    for ($c = 0; $c < 6; $c++) {
-                        $f[$c] = self::cellText($cells[$c] ?? null);
-                    }
-
-                    if ($f === ['', '', '', '', '', '']) {   // completely blank row: ignore
-                        if (++$blankRun > self::MAX_BLANK_RUN) {
-                            break;
-                        }
-                        continue;
-                    }
-                    $blankRun = 0;
-
-                    if ($valid + $invalid >= self::MAX_ROWS) {
-                        throw new SentenceImportException('The file has more than ' . self::MAX_ROWS . ' rows.');
-                    }
-
-                    $code    = trim($f[0]);
-                    $reasons = [];
-                    if ($code === '') {
-                        $code      = '#invalidID_' . $invalidId++;
-                        $reasons[] = 'Sentence code is empty';
-                    } elseif (isset($seen[$code])) {
-                        $reasons[] = 'Duplicate sentence code (first used in row ' . $seen[$code] . ')';
-                    } else {
-                        $seen[$code] = $rowNo;
-                    }
-
-                    $ok = $reasons === [];
-                    $ok ? $valid++ : $invalid++;
-
-                    fwrite($out, ($ok ? 'V' : 'I') . json_encode(
-                        [$rowNo, $code, $f[1], $f[2], $f[3], $f[4], $f[5], implode('; ', $reasons)],
-                        $flags
-                    ) . "\n");
+                $f = [];
+                for ($c = 0; $c < 6; $c++) {
+                    $f[$c] = $cells[$c] ?? '';
                 }
-                break;                              // only the active sheet
+
+                if ($f === ['', '', '', '', '', '']) {  // completely blank row: ignore
+                    if (++$blankRun > self::MAX_BLANK_RUN) {
+                        break;
+                    }
+                    continue;
+                }
+                $blankRun = 0;
+
+                if ($valid + $invalid >= self::MAX_ROWS) {
+                    throw new SentenceImportException('The file has more than ' . self::MAX_ROWS . ' rows.');
+                }
+
+                $code    = trim($f[0]);
+                $reasons = [];
+                if ($code === '') {
+                    $code      = '#invalidID_' . $invalidId++;
+                    $reasons[] = 'Sentence code is empty';
+                } elseif (isset($seen[$code])) {
+                    $reasons[] = 'Duplicate sentence code (first used in row ' . $seen[$code] . ')';
+                } else {
+                    $seen[$code] = $rowNo;
+                }
+
+                $ok = $reasons === [];
+                $ok ? $valid++ : $invalid++;
+
+                fwrite($out, ($ok ? 'V' : 'I') . json_encode(
+                    [$rowNo, $code, $f[1], $f[2], $f[3], $f[4], $f[5], implode('; ', $reasons)],
+                    $flags
+                ) . "\n");
             }
         } catch (SentenceImportException $e) {
             throw $e;
@@ -237,10 +213,6 @@ final class SentenceImport
             error_log('Sentence import parse error: ' . $e->getMessage());
             throw new SentenceImportException('The workbook could not be read. Make sure it is a valid .xlsx file.');
         } finally {
-            try {
-                $reader->close();
-            } catch (Throwable) {
-            }
             fclose($out);
         }
 
@@ -248,20 +220,6 @@ final class SentenceImport
             throw new SentenceImportException('No data rows were found on the active sheet.');
         }
         return ['total' => $valid + $invalid, 'valid' => $valid, 'invalid' => $invalid];
-    }
-
-    private static function cellText(mixed $v): string
-    {
-        if ($v === null) {
-            return '';
-        }
-        if ($v instanceof DateTimeInterface) {
-            return $v->format('Y-m-d H:i:s');
-        }
-        if (is_bool($v)) {
-            return $v ? '1' : '0';
-        }
-        return (string) $v;
     }
 
     /* ------------------------------------------------------------------ step 2: preview */
@@ -454,5 +412,272 @@ final class SentenceImport
         $stmt->close();
         $buf = [];
         return $n;
+    }
+}
+
+/**
+ * Minimal streaming .xlsx reader: needs only ext-zip and ext-xmlreader (php-zip, php-xml), no Composer package.
+ *
+ * Why not a library: workbooks whose shared-string table is NOT in row order (typical after pasting by column,
+ * sorting or heavy editing) make disk-cached readers re-read a chunk file for almost every cell, which turned a
+ * 55K-row import into many minutes. Here the shared strings are loaded ONCE into an array (random access, any
+ * order, ~1.5x the size of sharedStrings.xml in RAM) and only the sheet itself is streamed row by row.
+ */
+final class SentenceXlsx
+{
+    /** Uncompressed sharedStrings.xml limit; it ends up as roughly 1.5x that in RAM (a 20 MB file needs ~30 MB). */
+    public const MAX_SHARED_STRINGS_BYTES = 100 * 1048576;
+
+    private const NS_MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    private const NS_REL  = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    private const NS_PKG  = 'http://schemas.openxmlformats.org/package/2006/relationships';
+
+    /**
+     * Rows of the ACTIVE sheet.
+     *
+     * @return Generator<int, array<int,string>> Excel row number => [zero-based column => text], non-empty cells only
+     */
+    public static function rows(string $path): Generator
+    {
+        if (!class_exists(ZipArchive::class) || !class_exists(XMLReader::class)) {
+            throw new SentenceImportException('The PHP zip and xml extensions are required (php-zip, php-xml).');
+        }
+        $path = realpath($path) ?: $path;
+
+        $zip = new ZipArchive();
+        if ($zip->open($path) !== true) {
+            throw new SentenceImportException('The file is not a valid .xlsx workbook.');
+        }
+        try {
+            [$sheetPart, $sstPart] = self::locateParts($zip);
+            if ($zip->locateName($sheetPart) === false) {
+                throw new SentenceImportException('The workbook has no readable worksheet.');
+            }
+            $stat    = $zip->statName($sstPart);
+            $sstSize = $stat === false ? 0 : (int) $stat['size'];
+        } finally {
+            $zip->close();
+        }
+        if ($sstSize > self::MAX_SHARED_STRINGS_BYTES) {
+            throw new SentenceImportException('The workbook contains too much text to import safely (limit '
+                . (self::MAX_SHARED_STRINGS_BYTES / 1048576) . ' MB of text).');
+        }
+
+        $strings = $sstSize > 0 ? self::loadSharedStrings($path, $sstPart) : [];
+        yield from self::streamSheet($path, $sheetPart, $strings);
+    }
+
+    /** @return array{0:string,1:string} [worksheet part, shared strings part] */
+    private static function locateParts(ZipArchive $zip): array
+    {
+        $sheet = 'xl/worksheets/sheet1.xml';
+        $sst   = 'xl/sharedStrings.xml';
+
+        $wbXml  = $zip->getFromName('xl/workbook.xml');
+        $relXml = $zip->getFromName('xl/_rels/workbook.xml.rels');
+        if ($wbXml === false || $relXml === false) {
+            return [$sheet, $sst];
+        }
+
+        $rels = [];                                       // rId => [type, target]
+        $rd = new DOMDocument();
+        if (@$rd->loadXML($relXml, LIBXML_NONET)) {
+            $xp = new DOMXPath($rd);
+            $xp->registerNamespace('p', self::NS_PKG);
+            foreach ($xp->query('//p:Relationship') as $n) {
+                $rels[$n->getAttribute('Id')] = [$n->getAttribute('Type'), $n->getAttribute('Target')];
+            }
+        }
+        foreach ($rels as [$type, $target]) {
+            if (str_ends_with($type, '/sharedStrings')) {
+                $sst = self::partPath($target);
+            }
+        }
+
+        $wd = new DOMDocument();
+        if (@$wd->loadXML($wbXml, LIBXML_NONET)) {
+            $xp = new DOMXPath($wd);
+            $xp->registerNamespace('m', self::NS_MAIN);
+            $active = (int) $xp->evaluate('string(//m:workbookView/@activeTab)');   // "" -> 0
+            $sheets = $xp->query('//m:sheets/m:sheet');
+            $node   = $sheets->item($active) ?? $sheets->item(0);
+            if ($node !== null) {
+                $rid = $node->getAttributeNS(self::NS_REL, 'id');
+                if (isset($rels[$rid])) {
+                    $sheet = self::partPath($rels[$rid][1]);
+                }
+            }
+        }
+        return [$sheet, $sst];
+    }
+
+    private static function partPath(string $target): string
+    {
+        return str_starts_with($target, '/') ? ltrim($target, '/') : 'xl/' . $target;
+    }
+
+    /** @return list<string> */
+    private static function loadSharedStrings(string $path, string $part): array
+    {
+        $r = new XMLReader();
+        if (!$r->open('zip://' . $path . '#' . $part, null, LIBXML_NONET | LIBXML_COMPACT)) {
+            throw new SentenceImportException('Could not read the workbook text.');
+        }
+        $strings = [];
+        try {
+            while ($r->read()) {
+                if ($r->nodeType === XMLReader::ELEMENT && $r->localName === 'si') {
+                    $strings[] = self::readSi($r);
+                }
+            }
+        } finally {
+            $r->close();
+        }
+        return $strings;
+    }
+
+    /** Text of one <si>: plain <t>, or the <t> of every rich-text run; phonetic <rPh> runs are skipped. */
+    private static function readSi(XMLReader $r): string
+    {
+        if ($r->isEmptyElement) {
+            return '';
+        }
+        $depth = $r->depth;
+        $text  = '';
+        $inPh  = false;
+        while ($r->read()) {
+            if ($r->nodeType === XMLReader::END_ELEMENT) {
+                if ($r->depth === $depth) {
+                    break;                                  // </si>
+                }
+                if ($r->localName === 'rPh') {
+                    $inPh = false;
+                }
+                continue;
+            }
+            if ($r->nodeType !== XMLReader::ELEMENT) {
+                continue;
+            }
+            if ($r->localName === 'rPh') {
+                $inPh = !$r->isEmptyElement;
+            } elseif ($r->localName === 't' && !$inPh && !$r->isEmptyElement) {
+                $text .= $r->readString();
+            }
+        }
+        return self::unescape($text);
+    }
+
+    /**
+     * @param list<string> $strings
+     * @return Generator<int, array<int,string>>
+     */
+    private static function streamSheet(string $path, string $part, array $strings): Generator
+    {
+        $r = new XMLReader();
+        if (!$r->open('zip://' . $path . '#' . $part, null, LIBXML_NONET | LIBXML_COMPACT)) {
+            throw new SentenceImportException('Could not read the worksheet.');
+        }
+        try {
+            $rowNo = 0;
+            while ($r->read()) {
+                if ($r->nodeType !== XMLReader::ELEMENT || $r->localName !== 'row') {
+                    continue;
+                }
+                $rowNo = (int) $r->getAttribute('r') ?: $rowNo + 1;
+                $cells = [];
+
+                if (!$r->isEmptyElement) {
+                    $rowDepth = $r->depth;
+                    $col      = -1;
+                    while ($r->read()) {
+                        if ($r->nodeType === XMLReader::END_ELEMENT) {
+                            if ($r->depth === $rowDepth) {
+                                break;                      // </row>
+                            }
+                            continue;
+                        }
+                        if ($r->nodeType !== XMLReader::ELEMENT || $r->localName !== 'c') {
+                            continue;
+                        }
+
+                        $ref  = $r->getAttribute('r');
+                        $idx  = $ref !== null ? self::colIndex($ref) : -1;
+                        $col  = $idx >= 0 ? $idx : $col + 1;
+                        $type = $r->getAttribute('t');
+                        $v    = null;
+                        $inl  = '';
+
+                        if (!$r->isEmptyElement) {
+                            $cellDepth = $r->depth;
+                            while ($r->read()) {
+                                if ($r->nodeType === XMLReader::END_ELEMENT) {
+                                    if ($r->depth === $cellDepth) {
+                                        break;              // </c>
+                                    }
+                                    continue;
+                                }
+                                if ($r->nodeType !== XMLReader::ELEMENT) {
+                                    continue;
+                                }
+                                if ($r->localName === 'v') {
+                                    $v = $r->readString();
+                                } elseif ($r->localName === 't') {   // inside <is> (inline string)
+                                    $inl .= $r->readString();
+                                }
+                            }
+                        }
+
+                        $text = match ($type) {
+                            's'         => $v === null ? '' : ($strings[(int) $v] ?? ''),
+                            'inlineStr' => self::unescape($inl),
+                            'b'         => $v === '1' ? '1' : '0',
+                            'e'         => '',
+                            default     => $v ?? '',        // numbers and formula results as stored in the file
+                        };
+                        if ($text !== '') {
+                            $cells[$col] = $text;
+                        }
+                    }
+                }
+                yield $rowNo => $cells;
+            }
+        } finally {
+            $r->close();
+        }
+    }
+
+    /** "B7" => 1, "AA3" => 26; -1 if the reference has no letters. */
+    private static function colIndex(string $ref): int
+    {
+        $n = 0;
+        for ($i = 0, $l = strlen($ref); $i < $l; $i++) {
+            $ch = ord($ref[$i]) | 32;
+            if ($ch < 97 || $ch > 122) {
+                break;
+            }
+            $n = $n * 26 + ($ch - 96);
+        }
+        return $n - 1;
+    }
+
+    /** Excel writes control characters as _x000D_ (and a literal "_x" as _x005F_x). */
+    private static function unescape(string $s): string
+    {
+        if (!str_contains($s, '_x')) {
+            return $s;
+        }
+        return preg_replace_callback(
+            '/_x([0-9A-Fa-f]{4})_/',
+            static function (array $m): string {
+                $c = hexdec($m[1]);                                   // BMP code point -> UTF-8
+                return match (true) {
+                    $c < 0x80                    => chr($c),
+                    $c < 0x800                   => chr(0xC0 | $c >> 6) . chr(0x80 | $c & 0x3F),
+                    $c >= 0xD800 && $c <= 0xDFFF => '',               // lone surrogate: drop
+                    default                      => chr(0xE0 | $c >> 12) . chr(0x80 | ($c >> 6) & 0x3F) . chr(0x80 | $c & 0x3F),
+                };
+            },
+            $s
+        );
     }
 }

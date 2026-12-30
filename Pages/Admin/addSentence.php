@@ -5,7 +5,6 @@ set_time_limit(300);
 
 include_once "../../SQL_Queries/connection.php";
 require_once "Components/SentenceImport.php";
-require_once "../../Composer_Excel/vendor/autoload.php";   // must now contain openspout/openspout
 
 $userId = SentenceImport::requireAdmin($con);              // redirects + exit for non-admins
 $csrf   = SentenceImport::csrfToken();
